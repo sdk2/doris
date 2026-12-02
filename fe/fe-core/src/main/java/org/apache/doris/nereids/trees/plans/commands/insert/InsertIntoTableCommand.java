@@ -43,6 +43,7 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundHiveTableSink;
 import org.apache.doris.nereids.analyzer.UnboundMaxComputeTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -489,13 +490,20 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                 if (hiveExternalTable.isHiveTransactionalTable()) {
                     throw new UserException("Not supported insert into hive transactional table.");
                 }
-
+                HiveInsertCommandContext hiveInsertCtx = insertCtx
+                        .map(insertCommandContext -> (HiveInsertCommandContext) insertCommandContext)
+                        .orElseGet(HiveInsertCommandContext::new);
+                if (hiveInsertCtx.getStaticPartitionSpec() == null
+                        && originLogicalQuery instanceof UnboundHiveTableSink) {
+                    hiveInsertCtx.setStaticPartitionSpec(
+                            InsertUtils.extractStaticPartitionSpec((UnboundHiveTableSink<?>) originLogicalQuery));
+                }
                 return ExecutorFactory.from(
                         planner,
                         dataSink,
                         physicalSink,
                         () -> new HiveInsertExecutor(ctx, hiveExternalTable, label, planner,
-                                Optional.of(insertCtx.orElse((new HiveInsertCommandContext()))), emptyInsert, jobId)
+                                Optional.of(hiveInsertCtx), emptyInsert, jobId)
                 );
                 // set hive query options
             } else if (physicalSink instanceof PhysicalIcebergTableSink) {

@@ -28,6 +28,8 @@ import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.ThriftHMSCachedClient;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.foundation.util.PathUtils;
+import org.apache.doris.nereids.trees.plans.commands.insert.HiveInsertCommandContext;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertCommandContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.THiveTableSink;
 
@@ -143,6 +145,139 @@ public class HiveTableSinkTest {
                 Assert.assertEquals(zone, wireSink.getHiveParquetTimeZone());
             }
         }
+    }
+
+    // The PARTITION clause of a fully static insert keeps the user's casing (e.g.
+    // PARTITION(P_DATE='20261019')), while Hive partition columns are always lowercase in HMS.
+    // getFullyStaticPartitionValues must match them case-insensitively instead of silently falling
+    // back to the full cached partition list (and the slow, full-table-scan HMS access that comes
+    // with it) just because the casing differs.
+    @Test
+    public void testGetFullyStaticPartitionValuesCaseInsensitive() {
+        new MockUp<HMSExternalTable>() {
+            @Mock
+            public List<Column> getPartitionColumns() {
+                return new ArrayList<Column>() {{
+                        add(new Column("p_date", PrimitiveType.VARCHAR));
+                    }
+                };
+            }
+        };
+        HMSExternalCatalog hmsExternalCatalog = new HMSExternalCatalog();
+        hmsExternalCatalog.setInitializedForTest(true);
+        HMSExternalDatabase db = new HMSExternalDatabase(hmsExternalCatalog, 10000, "hive_db1", "hive_db1");
+        HMSExternalTable tbl = new HMSExternalTable(10001, "hive_tbl1", "hive_db1", hmsExternalCatalog, db);
+        HiveTableSink hiveTableSink = new HiveTableSink(tbl);
+
+        HiveInsertCommandContext insertCtx = new HiveInsertCommandContext();
+        insertCtx.setStaticPartitionSpec(new HashMap<String, String>() {{
+                put("P_DATE", "20261019");
+            }
+        });
+
+        List<List<String>> result = hiveTableSink.getFullyStaticPartitionValues(
+                Optional.<InsertCommandContext>of(insertCtx));
+        Assert.assertNotNull("uppercase partition column name must still resolve the static partition "
+                + "instead of falling back to the full cached partition list", result);
+        Assert.assertEquals(1, result.size());
+        Assert.assertEquals(new ArrayList<String>() {{
+                add("20261019");
+            }
+        }, result.get(0));
+    }
+
+    // Any partition column with no matching key at all (case-insensitively) is a dynamic/mixed
+    // partition insert: must still fall back to the full cached partition list (return null).
+    @Test
+    public void testGetFullyStaticPartitionValuesFallsBackWhenColumnMissing() {
+        new MockUp<HMSExternalTable>() {
+            @Mock
+            public List<Column> getPartitionColumns() {
+                return new ArrayList<Column>() {{
+                        add(new Column("p_date", PrimitiveType.VARCHAR));
+                        add(new Column("hour", PrimitiveType.VARCHAR));
+                    }
+                };
+            }
+        };
+        HMSExternalCatalog hmsExternalCatalog = new HMSExternalCatalog();
+        hmsExternalCatalog.setInitializedForTest(true);
+        HMSExternalDatabase db = new HMSExternalDatabase(hmsExternalCatalog, 10000, "hive_db1", "hive_db1");
+        HMSExternalTable tbl = new HMSExternalTable(10001, "hive_tbl1", "hive_db1", hmsExternalCatalog, db);
+        HiveTableSink hiveTableSink = new HiveTableSink(tbl);
+
+        HiveInsertCommandContext insertCtx = new HiveInsertCommandContext();
+        // Only p_date is static; hour is dynamic (mixed partition insert).
+        insertCtx.setStaticPartitionSpec(new HashMap<String, String>() {{
+                put("P_DATE", "20261019");
+            }
+        });
+
+        Assert.assertNull(hiveTableSink.getFullyStaticPartitionValues(Optional.<InsertCommandContext>of(insertCtx)));
+    }
+
+    // A non-string static partition value cannot locate the partition by its literal text: an INT
+    // column given '07' stores '7'. The sink must keep the full cached list instead of narrowing to
+    // a text that will not match.
+    @Test
+    public void testGetFullyStaticPartitionValuesFallsBackForNonStringPartition() {
+        new MockUp<HMSExternalTable>() {
+            @Mock
+            public List<Column> getPartitionColumns() {
+                return new ArrayList<Column>() {{
+                        add(new Column("hour", PrimitiveType.INT));
+                    }
+                };
+            }
+        };
+        HMSExternalCatalog hmsExternalCatalog = new HMSExternalCatalog();
+        hmsExternalCatalog.setInitializedForTest(true);
+        HMSExternalDatabase db = new HMSExternalDatabase(hmsExternalCatalog, 10000, "hive_db1", "hive_db1");
+        HMSExternalTable tbl = new HMSExternalTable(10001, "hive_tbl1", "hive_db1", hmsExternalCatalog, db);
+        HiveTableSink hiveTableSink = new HiveTableSink(tbl);
+
+        HiveInsertCommandContext insertCtx = new HiveInsertCommandContext();
+        insertCtx.setStaticPartitionSpec(new HashMap<String, String>() {{
+                put("hour", "07");
+            }
+        });
+
+        Assert.assertNull(hiveTableSink.getFullyStaticPartitionValues(Optional.<InsertCommandContext>of(insertCtx)));
+    }
+
+    // An empty static value is stored by Hive as the default partition name, which is what the cached
+    // partition-values list carries. The lookup must use that name, not the empty string.
+    @Test
+    public void testGetFullyStaticPartitionValuesMapsEmptyValueToDefaultPartition() {
+        new MockUp<HMSExternalTable>() {
+            @Mock
+            public List<Column> getPartitionColumns() {
+                return new ArrayList<Column>() {{
+                        add(new Column("p_date", PrimitiveType.VARCHAR));
+                    }
+                };
+            }
+        };
+        HMSExternalCatalog hmsExternalCatalog = new HMSExternalCatalog();
+        hmsExternalCatalog.setInitializedForTest(true);
+        HMSExternalDatabase db = new HMSExternalDatabase(hmsExternalCatalog, 10000, "hive_db1", "hive_db1");
+        HMSExternalTable tbl = new HMSExternalTable(10001, "hive_tbl1", "hive_db1", hmsExternalCatalog, db);
+        HiveTableSink hiveTableSink = new HiveTableSink(tbl);
+
+        HiveInsertCommandContext insertCtx = new HiveInsertCommandContext();
+        insertCtx.setStaticPartitionSpec(new HashMap<String, String>() {{
+                put("p_date", "");
+            }
+        });
+
+        List<List<String>> result = hiveTableSink.getFullyStaticPartitionValues(
+                Optional.<InsertCommandContext>of(insertCtx));
+        Assert.assertNotNull(result);
+        Assert.assertEquals(1, result.size());
+        Assert.assertEquals(new ArrayList<String>() {{
+                add("__HIVE_DEFAULT_PARTITION__");
+            }
+        }, result.get(0));
     }
 
     private void mockDifferLocationTable(String location) {

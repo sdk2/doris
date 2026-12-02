@@ -56,6 +56,8 @@ import org.apache.hadoop.hive.metastore.api.Table;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -116,7 +118,7 @@ public class HiveTableSink extends BaseExternalTableDataSink {
         }
         tSink.setColumns(targetColumns);
 
-        setPartitionValues(tSink);
+        setPartitionValues(tSink, insertCtx);
 
         StorageDescriptor sd = targetTable.getRemoteTable().getSd();
         THiveBucket bucketInfo = new THiveBucket();
@@ -206,7 +208,8 @@ public class HiveTableSink extends BaseExternalTableDataSink {
         tSink.setCompressionType(getTFileCompressType(compressType));
     }
 
-    private void setPartitionValues(THiveTableSink tSink) throws AnalysisException {
+    private void setPartitionValues(THiveTableSink tSink, Optional<InsertCommandContext> insertCtx)
+            throws AnalysisException {
         if (ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setSinkGetPartitionsStartTime();
         }
@@ -215,13 +218,23 @@ public class HiveTableSink extends BaseExternalTableDataSink {
 
         List<HivePartition> hivePartitions = new ArrayList<>();
         if (targetTable.isPartitionedTable()) {
+            List<List<String>> partitionValuesList;
+            List<List<String>> staticOnlyValues = getFullyStaticPartitionValues(insertCtx);
+            if (staticOnlyValues != null) {
+                // Fully static insert (e.g. INSERT [OVERWRITE] TABLE t PARTITION(p_date='20261019') ...):
+                // only the partition named in the PARTITION clause can be written, so load exactly that
+                // one instead of the whole table's cached partition list. Partitions not present in HMS
+                // are simply absent from the loaded list and are treated as NEW partitions by the writer.
+                partitionValuesList = staticOnlyValues;
+            } else {
+                // Get partition values from cache (similar to HiveScanNode)
+                HiveExternalMetaCache.HivePartitionValues partitionValues =
+                        targetTable.getHivePartitionValues(MvccUtil.getSnapshotFromContext(targetTable));
+                partitionValuesList = new ArrayList<>(partitionValues.getPartitionValuesMap().values());
+            }
             // Get partitions from cache instead of HMS client (similar to HiveScanNode)
             HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr()
                     .hive(targetTable.getCatalog().getId());
-            HiveExternalMetaCache.HivePartitionValues partitionValues =
-                    targetTable.getHivePartitionValues(MvccUtil.getSnapshotFromContext(targetTable));
-            List<List<String>> partitionValuesList =
-                    new ArrayList<>(partitionValues.getPartitionValuesMap().values());
             hivePartitions = cache.getAllPartitionsWithCache(targetTable, partitionValuesList);
         }
 
@@ -246,6 +259,58 @@ public class HiveTableSink extends BaseExternalTableDataSink {
         if (ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setSinkGetPartitionsFinishTime();
         }
+    }
+
+    // Returns the partitions written by a fully static insert (one entry, ordered by the table's
+    // partition columns), or null when the statement is not fully static (no insert context, no
+    // static PARTITION clause, dynamic or mixed partition columns, or non-literal values), in which
+    // case the cached full partition list is used as before.
+    //
+    // Visible to HiveTableSinkTest (same package).
+    List<List<String>> getFullyStaticPartitionValues(Optional<InsertCommandContext> insertCtx) {
+        if (!insertCtx.isPresent() || !(insertCtx.get() instanceof HiveInsertCommandContext)) {
+            return null;
+        }
+        Map<String, String> staticPartitionSpec =
+                ((HiveInsertCommandContext) insertCtx.get()).getStaticPartitionSpec();
+        if (staticPartitionSpec == null || staticPartitionSpec.isEmpty()) {
+            return null;
+        }
+        // Partition column names are stored lowercase in HMS, while the spec keys keep the user's
+        // casing from the PARTITION clause (e.g. PARTITION(P_DATE='...')). Fold the spec's keys to
+        // lowercase once so the lookup below is effectively case-insensitive; folding the (already
+        // lowercase) column name instead, as a previous version of this method did, never matches an
+        // upper/mixed-case user key and silently falls back to the full cached partition list.
+        Map<String, String> lowerCaseStaticPartitionSpec = new HashMap<>(staticPartitionSpec.size());
+        for (Map.Entry<String, String> entry : staticPartitionSpec.entrySet()) {
+            lowerCaseStaticPartitionSpec.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+        }
+        List<Column> partitionColumns = targetTable.getPartitionColumns();
+        for (Column partitionColumn : partitionColumns) {
+            if (!partitionColumn.getType().isStringType()) {
+                // The static literal keeps its text form while the cached partition value is the value
+                // the writer actually materializes (an INT column given '01' stores '1'), so a text
+                // match could miss the target and misclassify it as NEW. Keep the full list.
+                return null;
+            }
+        }
+        List<String> values = new ArrayList<>(partitionColumns.size());
+        for (Column partitionColumn : partitionColumns) {
+            String value = lowerCaseStaticPartitionSpec.get(partitionColumn.getName().toLowerCase(Locale.ROOT));
+            if (value == null) {
+                // Some partition columns are dynamic: fall back to the cached full partition list.
+                return null;
+            }
+            if (value.isEmpty()) {
+                // Hive stores an empty partition value as the default partition name; the cached
+                // partition list carries that name, not the empty string.
+                value = HiveExternalMetaCache.HIVE_DEFAULT_PARTITION;
+            }
+            values.add(value);
+        }
+        List<List<String>> partitionValuesList = new ArrayList<>(1);
+        partitionValuesList.add(values);
+        return partitionValuesList;
     }
 
     private void setSerDeProperties(THiveTableSink tSink) {

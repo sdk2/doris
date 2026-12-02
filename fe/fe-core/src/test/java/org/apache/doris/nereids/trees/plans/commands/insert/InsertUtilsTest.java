@@ -34,11 +34,16 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundHiveTableSink;
 import org.apache.doris.nereids.analyzer.UnboundIcebergTableSink;
 import org.apache.doris.nereids.analyzer.UnboundInlineTable;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalInlineTable;
 import org.apache.doris.qe.ConnectContext;
@@ -59,7 +64,10 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -425,5 +433,28 @@ public class InsertUtilsTest {
         NamedExpression expression = InsertUtils.generateDefaultExpression(column, Optional.empty());
 
         Assertions.assertInstanceOf(NullLiteral.class, expression.child(0));
+    }
+
+    @Test
+    public void testExtractStaticPartitionSpec() {
+        Map<String, Expression> spec = new LinkedHashMap<>();
+        spec.put("p_date", new StringLiteral("20261019"));
+        spec.put("hour", new IntegerLiteral(7));
+        // non-literal values are skipped; they are rejected later by BindSink at bind time
+        spec.put("other", new Add(new IntegerLiteral(1), new IntegerLiteral(2)));
+        // SQL NULL is a Literal but must not become the lookup text "NULL".
+        spec.put("null_key", new NullLiteral());
+
+        Map<String, String> values = InsertUtils.extractStaticPartitionSpec(spec);
+        Assertions.assertEquals(2, values.size());
+        Assertions.assertEquals("20261019", values.get("p_date"));
+        Assertions.assertEquals("7", values.get("hour"));
+        Assertions.assertFalse(values.containsKey("other"));
+        Assertions.assertFalse(values.containsKey("null_key"));
+
+        Assertions.assertTrue(InsertUtils.extractStaticPartitionSpec((Map<String, Expression>) null).isEmpty());
+        Assertions.assertTrue(
+                InsertUtils.extractStaticPartitionSpec(new HashMap<String, Expression>()).isEmpty());
+        Assertions.assertTrue(InsertUtils.extractStaticPartitionSpec((UnboundHiveTableSink<?>) null).isEmpty());
     }
 }

@@ -111,6 +111,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1012,5 +1013,39 @@ public class InsertUtils {
         }
 
         return finalErrorMsg.toString();
+    }
+
+    /**
+     * Extract literal static partition values from the PARTITION clause of an insert into a hive
+     * table, e.g. {@code INSERT [OVERWRITE] TABLE t PARTITION(p_date='20261019') SELECT ...}
+     * <p>Non-literal values are skipped here: they are rejected later by
+     * {@code BindSink#validateHiveStaticPartition}. The map is empty when the clause carries nothing
+     * usable, so callers can safely fall back to the non-static path. Values are keyed by the column
+     * name as written by the user; consumers must match partition column names case-insensitively.
+     */
+    public static Map<String, String> extractStaticPartitionSpec(UnboundHiveTableSink<?> sink) {
+        if (sink == null) {
+            return new HashMap<>();
+        }
+        return extractStaticPartitionSpec(sink.getStaticPartitionKeyValues());
+    }
+
+    /**
+     * Same as {@link #extractStaticPartitionSpec(UnboundHiveTableSink)} but works directly on the
+     * raw static partition key-value map of the PARTITION clause (null or empty in means empty out).
+     */
+    public static Map<String, String> extractStaticPartitionSpec(Map<String, Expression> staticPartitionKeyValues) {
+        Map<String, String> staticSpec = new HashMap<>();
+        if (staticPartitionKeyValues == null || staticPartitionKeyValues.isEmpty()) {
+            return staticSpec;
+        }
+        for (Map.Entry<String, Expression> entry : staticPartitionKeyValues.entrySet()) {
+            // SQL NULL is a Literal but has no static partition text; leave it out so the caller keeps
+            // the full partition list instead of looking up the string "NULL".
+            if (entry.getValue() instanceof Literal && !(entry.getValue() instanceof NullLiteral)) {
+                staticSpec.put(entry.getKey(), ((Literal) entry.getValue()).getStringValue());
+            }
+        }
+        return staticSpec;
     }
 }

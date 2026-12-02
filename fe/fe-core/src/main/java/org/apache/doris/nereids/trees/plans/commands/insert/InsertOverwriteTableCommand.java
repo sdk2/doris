@@ -395,6 +395,7 @@ public class InsertOverwriteTableCommand extends Command implements NeedAuditEnc
                     sink.getStaticPartitionKeyValues());
             insertCtx = new HiveInsertCommandContext();
             ((HiveInsertCommandContext) insertCtx).setOverwrite(true);
+            ((HiveInsertCommandContext) insertCtx).setStaticPartitionSpec(InsertUtils.extractStaticPartitionSpec(sink));
         } else if (logicalQuery instanceof UnboundIcebergTableSink) {
             UnboundIcebergTableSink<?> sink = (UnboundIcebergTableSink<?>) logicalQuery;
             copySink = (UnboundLogicalSink<?>) UnboundTableSinkCreator.createUnboundTableSink(
@@ -473,6 +474,8 @@ public class InsertOverwriteTableCommand extends Command implements NeedAuditEnc
         } else if (logicalQuery instanceof UnboundHiveTableSink) {
             insertCtx = new HiveInsertCommandContext();
             ((HiveInsertCommandContext) insertCtx).setOverwrite(true);
+            ((HiveInsertCommandContext) insertCtx).setStaticPartitionSpec(InsertUtils.extractStaticPartitionSpec(
+                    (UnboundHiveTableSink<?>) logicalQuery));
         } else {
             throw new UserException("Current catalog does not support insert overwrite with auto-detect partition.");
         }
