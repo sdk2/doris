@@ -61,6 +61,7 @@ import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -114,6 +115,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private static final long COMMIT_LOCK_TIMEOUT_MS = 5000;
     private static final long COMMIT_LOCK_HEARTBEAT_SECONDS = 10;
     private static final int NOTIFICATION_BATCH_SIZE = 1000;
+    private static final int MAX_LISTED_REJECTED_PARTITIONS = 5;
 
     private final long transactionId;
     private final HmsClient hmsClient;
@@ -245,6 +247,40 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
     @Override
     public void commit() {
+        // Only decide after all successful final reports have transferred their files and upload IDs.
+        // Throwing from addCommitData would cancel sibling fragments before that handoff.
+        if (hivePartitionUpdates.stream().anyMatch(THivePartitionUpdate::isRejectedTextWrite)) {
+            List<String> rejectedPartitions = hivePartitionUpdates.stream()
+                    .filter(THivePartitionUpdate::isRejectedTextWrite)
+                    .map(THivePartitionUpdate::getName)
+                    .filter(name -> !name.isEmpty())
+                    .distinct()
+                    .collect(Collectors.toList());
+            String rejectedPartitionSummary = "";
+            if (!rejectedPartitions.isEmpty()) {
+                String listed = rejectedPartitions.stream()
+                        .limit(MAX_LISTED_REJECTED_PARTITIONS)
+                        .collect(Collectors.joining(", "));
+                rejectedPartitionSummary = ", partitions: " + listed
+                        + (rejectedPartitions.size() > MAX_LISTED_REJECTED_PARTITIONS
+                                ? ", ... (" + rejectedPartitions.size() + " total)" : "");
+            }
+            DorisConnectorException rejection = new DorisConnectorException(
+                    "Cannot write Hive TEXT files with positive skip.header.line.count or "
+                            + "skip.footer.line.count: Hive would skip data rows (table "
+                            + nameMapping.getFullRemoteName() + rejectedPartitionSummary + ")");
+            try {
+                if (stagingDirectory.isPresent()) {
+                    deleteRejectedWriteFiles(stagingDirectory.get());
+                } else {
+                    rollback();
+                }
+            } catch (Exception cleanupFailure) {
+                LOG.warn("Failed to clean up rejected Hive write {}", queryId, cleanupFailure);
+                rejection.addSuppressed(cleanupFailure);
+            }
+            throw rejection;
+        }
         long lockId;
         try {
             String user = session == null ? "doris" : session.getUser();
@@ -270,6 +306,55 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                 // a retry that could duplicate data. HMS expires abandoned standalone locks as a fallback.
                 LOG.warn("Failed to release hive commit lock {} for {}", lockId, queryId, e);
             }
+        }
+    }
+
+    // Match the reported directory and file name against actual files under the per-write
+    // staging root. Never delete a directory or use a reported path to select a filesystem.
+    private void deleteRejectedWriteFiles(String root) throws IOException {
+        Map<String, String> directories = new HashMap<>();
+        for (THivePartitionUpdate update : hivePartitionUpdates) {
+            if (!update.isRejectedTextWrite()) {
+                for (String file : update.getFileNames()) {
+                    directories.put(file, update.getLocation().getWritePath());
+                }
+            }
+        }
+        if (directories.isEmpty()) {
+            return;
+        }
+        Location staging = Location.of(root);
+        FileSystem fs = getFileSystem().forLocation(staging);
+        String prefix = queryId + "_";
+        IOException failure = null;
+        // OneLake uses Hadoop paths on BE, but FE lists blobs through Azure's URI decoder.
+        // Quote the literal staging prefix once. Listed blob names are already raw SDK keys.
+        boolean abfs = fs instanceof ObjFileSystem
+                && ("abfs".equalsIgnoreCase(staging.scheme()) || "abfss".equalsIgnoreCase(staging.scheme()));
+        URI rootUri = new Path(root).toUri();
+        Location listing = abfs ? Location.of(rootUri.toASCIIString().replace("+", "%2B")) : staging;
+        for (FileEntry entry : fs.listFilesRecursive(listing)) {
+            Location file = entry.location();
+            String name = file.fileName();
+            if (name.startsWith(prefix) && HiveWriteUtils.pathsEqual(directories.get(name), file.parent().uri())) {
+                try {
+                    if (abfs) {
+                        String path = file.withoutScheme();
+                        String key = path.substring(path.indexOf('/') + 1);
+                        ((ObjFileSystem) fs).deleteObjectsByKeys(rootUri.getUserInfo(), List.of(key));
+                    } else {
+                        fs.delete(file, false);
+                    }
+                } catch (IOException e) {
+                    if (failure == null) {
+                        failure = new IOException("Failed to clean up rejected Hive write " + queryId);
+                    }
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -1539,12 +1624,13 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                 try {
                     resolved = getFileSystem().forLocation(Location.of(uncompletedMpuPendingUpload.path));
                 } catch (Exception e) {
-                    LOG.warn("Failed to resolve filesystem for MPU abort {}: {}", remotePath, e.getMessage());
+                    LOG.warn("Failed to resolve filesystem for MPU abort {} in query {}: {}",
+                            remotePath, queryId, e.getMessage());
                     continue;
                 }
                 if (!(resolved instanceof ObjFileSystem)) {
-                    LOG.warn("FileSystem {} is not object-storage, skipping MPU abort for {}",
-                            resolved.getClass().getSimpleName(), uncompletedMpuPendingUpload.path);
+                    LOG.warn("FileSystem {} is not object-storage, skipping MPU abort for {} in query {}",
+                            resolved.getClass().getSimpleName(), uncompletedMpuPendingUpload.path, queryId);
                     continue;
                 }
                 ObjFileSystem objFs = (ObjFileSystem) resolved;
@@ -1555,7 +1641,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                             return null;
                         });
                     } catch (Exception e) {
-                        LOG.warn("Failed to abort MPU for {}: {}", remotePath, e.getMessage());
+                        LOG.warn("Failed to abort MPU for {} in query {}: {}", remotePath, queryId, e.getMessage());
                     }
                 }, fileSystemExecutor));
             }

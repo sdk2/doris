@@ -71,7 +71,11 @@ public:
 
     inline int file_name_index() const { return _file_name_index; }
 
-    inline size_t written_len() { return _file_format_transformer->written_len(); }
+    bool rejected_text_write() const { return _rejected_text_write; }
+
+    inline size_t written_len() {
+        return _rejected_text_write ? 0 : _file_format_transformer->written_len();
+    }
 
 private:
     std::string _get_target_file_name();
@@ -103,6 +107,7 @@ private:
     TFileCompressType::type _hive_compress_type;
     const THiveSerDeProperties* _hive_serde_properties;
     const std::map<std::string, std::string>& _hadoop_conf;
+    bool _rejected_text_write = false;
     bool _supports_deferred_azure_multipart = false;
     std::optional<std::string> _hive_parquet_time_zone;
 

@@ -37,6 +37,7 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.UploadPartResult;
 import org.apache.doris.filesystem.azure.AzureFileSystem;
 import org.apache.doris.filesystem.azure.AzureObjStorage;
+import org.apache.doris.filesystem.azure.AzureUri;
 import org.apache.doris.filesystem.hdfs.DFSFileSystem;
 import org.apache.doris.filesystem.spi.ObjFileSystem;
 import org.apache.doris.filesystem.spi.ObjStorage;
@@ -263,7 +264,7 @@ public class HiveConnectorTransactionTest {
     }
 
     /** In-memory object operations; enumeration and rename behavior come from the real AzureFileSystem. */
-    private static final class RecordingAzureStorage extends AzureObjStorage {
+    private static class RecordingAzureStorage extends AzureObjStorage {
         private final Map<String, String> objects = new ConcurrentHashMap<>();
 
         RecordingAzureStorage() {
@@ -271,7 +272,7 @@ public class HiveConnectorTransactionTest {
         }
 
         @Override
-        public RemoteObjects listObjects(String prefix, String continuationToken) {
+        public RemoteObjects listObjects(String prefix, String continuationToken) throws IOException {
             List<String> matching = objects.keySet().stream().filter(key -> key.startsWith(prefix))
                     .filter(key -> continuationToken == null || key.compareTo(continuationToken) > 0)
                     .sorted().collect(Collectors.toList());
@@ -303,7 +304,7 @@ public class HiveConnectorTransactionTest {
         }
 
         @Override
-        public void deleteObject(String path) {
+        public void deleteObject(String path) throws IOException {
             objects.remove(path);
         }
     }
@@ -686,6 +687,220 @@ public class HiveConnectorTransactionTest {
                 "a classification failure before HmsCommitter creation must abort its provider upload");
         Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("updateTableStatistics")),
                 "classification failure must not publish HMS metadata");
+    }
+
+    private static byte[] rejectedTextWrite() throws TException {
+        THivePartitionUpdate rejected = new THivePartitionUpdate();
+        rejected.setName("dt=text");
+        rejected.setRejectedTextWrite(true);
+        return serialize(rejected);
+    }
+
+    @Test
+    public void rejectedTextWriteAbortsSiblingUploadsInEitherReportOrder() throws TException {
+        for (boolean textFirst : Arrays.asList(true, false)) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = table(true, Collections.singletonMap("skip.header.line.count", "1"));
+            RecordingObjStorage storage = new RecordingObjStorage();
+            HiveConnectorTransaction txn = newTxnWithFs(client, new RecordingObjFileSystem(storage));
+            txn.beginWrite(null, DB, TBL, ctx(false));
+            byte[] upload = serialize(puWithMpu("dt=orc", TUpdateMode.APPEND, "s3://bucket/db/t/dt=orc",
+                    "bucket", "db/t/dt=orc/data", "upload-1", Collections.singletonMap(1, "etag")));
+            txn.addCommitData(textFirst ? rejectedTextWrite() : upload);
+            txn.addCommitData(textFirst ? upload : rejectedTextWrite());
+            Assertions.assertTrue(storage.calls.isEmpty());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains("skip.header.line.count"), error.getMessage());
+            Assertions.assertEquals(Collections.singletonList("abort:s3://bucket/db/t/dt=orc/data:upload-1"),
+                    storage.calls);
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
+    }
+
+    @Test
+    public void rejectedTextWritePreservesOneLakeBlobKeys() throws Exception {
+        String authority = "abfss://workspace@onelake.dfs.fabric.microsoft.com/";
+        String staging = authority + "lake.lakehouse/Files/t+%2F/.staging/query";
+        String file = "query_file.parquet";
+        RecordingAzureStorage storage = new RecordingAzureStorage() {
+            @Override
+            public RemoteObjects listObjects(String prefix, String token) throws IOException {
+                return super.listObjects(authority + AzureUri.parse(prefix).key(), token);
+            }
+
+            @Override
+            public void deleteObject(String path) throws IOException {
+                AzureUri uri = AzureUri.parse(path);
+                deleteObjectsByKeys(uri.container(), Collections.singletonList(uri.key()));
+            }
+
+            @Override
+            public void deleteObjectsByKeys(String container, List<String> keys) {
+                for (String key : keys) {
+                    super.objects.remove("abfss://" + container + "@onelake.dfs.fabric.microsoft.com/" + key);
+                }
+            }
+        };
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.header.line.count", "1"));
+        try (AzureFileSystem fs = new AzureFileSystem(storage)) {
+            for (String value : List.of("a+b", "a b", "a%2Fb")) {
+                String partition = "dt=" + value;
+                String dir = staging + "/" + partition;
+                String staged = dir + "/" + file;
+                String other = staging + "/dt=" + (value.equals("a+b") ? "a b" : "a/b") + "/" + file;
+                storage.objects.put(staged, "staged");
+                storage.objects.put(other, "keep");
+                HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+                txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                        Collections.emptyMap(), "query", TFileType.FILE_HDFS, staging));
+                txn.addCommitData(serialize(pu(partition, TUpdateMode.APPEND, dir, List.of(file), 4, 1)));
+                txn.addCommitData(rejectedTextWrite());
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                txn.close();
+                Assertions.assertEquals(0, error.getSuppressed().length);
+                Assertions.assertFalse(storage.objects.containsKey(staged), staged);
+                Assertions.assertEquals("keep", storage.objects.get(other));
+            }
+        }
+    }
+
+    @Test
+    public void rejectedTextWriteRemovesRolledFilesOnlyForThisQuery(@TempDir Path staging) throws Exception {
+        Path dir = Files.createDirectories(staging.resolve("dt=parquet"));
+        Path first = Files.writeString(dir.resolve("query-1_file-0.parquet"), "rolled");
+        Path last = Files.writeString(dir.resolve("query-1_file-1.parquet"), "last");
+        Path other = Files.writeString(dir.resolve("query-10_file-0.parquet"), "keep");
+        Path sibling = Files.createDirectory(staging.resolve("dt=other"));
+        Path sameName = Files.writeString(sibling.resolve(first.getFileName()), "unrelated");
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.footer.line.count", "1"));
+        try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap())) {
+            HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Collections.emptyMap(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+            for (Path file : Arrays.asList(first, last)) {
+                txn.addCommitData(serialize(pu("dt=parquet", TUpdateMode.NEW, dir.toString(),
+                        Collections.singletonList(file.getFileName().toString()), 4, 1)));
+            }
+            txn.addCommitData(rejectedTextWrite());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains("skip.footer.line.count"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("db.t"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("dt=text"), error.getMessage());
+            Assertions.assertFalse(Files.exists(first));
+            Assertions.assertFalse(Files.exists(last));
+            Assertions.assertEquals("keep", Files.readString(other));
+            Assertions.assertEquals("unrelated", Files.readString(sameName));
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
+    }
+
+    @Test
+    public void rejectedTextWriteStillRejectsWhenCleanupDeleteFails(@TempDir Path staging) throws Exception {
+        Path dir = Files.createDirectories(staging.resolve("dt=parquet"));
+        Path staged = Files.writeString(dir.resolve("query-1_file-0.parquet"), "rolled");
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.header.line.count", "1"));
+        try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap()) {
+            @Override
+            public void delete(Location location, boolean recursive) throws IOException {
+                throw new IOException("forced delete failure");
+            }
+        }) {
+            HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Collections.emptyMap(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+            txn.addCommitData(serialize(pu("dt=parquet", TUpdateMode.NEW, dir.toString(),
+                    Collections.singletonList(staged.getFileName().toString()), 4, 1)));
+            txn.addCommitData(rejectedTextWrite());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains("skip.header.line.count"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("db.t"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("dt=text"), error.getMessage());
+            Assertions.assertEquals(1, error.getSuppressed().length);
+            Assertions.assertTrue(error.getSuppressed()[0].getMessage()
+                    .contains("Failed to clean up rejected Hive write"));
+            Assertions.assertTrue(Files.exists(staged));
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
+    }
+
+    @Test
+    public void rejectedTextWriteStillRejectsWhenCleanupListingFails(@TempDir Path staging) throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.footer.line.count", "1"));
+        try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap()) {
+            @Override
+            public FileIterator list(Location location) throws IOException {
+                throw new IOException("forced listing failure");
+            }
+        }) {
+            HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Collections.emptyMap(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+            txn.addCommitData(serialize(pu("dt=parquet", TUpdateMode.NEW,
+                    staging.resolve("dt=parquet").toString(),
+                    Collections.singletonList("query-1_file-0.parquet"), 4, 1)));
+            txn.addCommitData(rejectedTextWrite());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains("skip.footer.line.count"), error.getMessage());
+            Assertions.assertEquals(1, error.getSuppressed().length);
+            Assertions.assertInstanceOf(IOException.class, error.getSuppressed()[0]);
+            Assertions.assertTrue(error.getSuppressed()[0].getMessage().contains("forced listing failure"));
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
+    }
+
+    @Test
+    public void rejectedTextWriteStillRejectsWhenCleanupSeesMalformedUpdate(@TempDir Path staging)
+            throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.header.line.count", "1"));
+        try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap())) {
+            HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Collections.emptyMap(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+            THivePartitionUpdate malformed = pu("dt=parquet", TUpdateMode.NEW, staging.toString(),
+                    Collections.singletonList("query-1_file-0.parquet"), 4, 1);
+            malformed.unsetLocation();
+            txn.addCommitData(serialize(malformed));
+            txn.addCommitData(rejectedTextWrite());
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains("skip.header.line.count"), error.getMessage());
+            Assertions.assertEquals(1, error.getSuppressed().length);
+            Assertions.assertInstanceOf(NullPointerException.class, error.getSuppressed()[0]);
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
+    }
+
+    @Test
+    public void rejectedTextWriteMessageListsOnlyFirstFewPartitions(@TempDir Path staging) throws Exception {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = table(true, Collections.singletonMap("skip.header.line.count", "1"));
+        try (DFSFileSystem fs = new DFSFileSystem(Collections.emptyMap())) {
+            HiveConnectorTransaction txn = newTxnWithFs(client, fs);
+            txn.beginWrite(null, DB, TBL, new HiveWriteContext(WriteOperation.INSERT, false,
+                    Collections.emptyMap(), "query-1", TFileType.FILE_HDFS, staging.toString()));
+            for (int i = 0; i < 8; i++) {
+                THivePartitionUpdate rejected = new THivePartitionUpdate();
+                rejected.setName("dt=p" + i);
+                rejected.setRejectedTextWrite(true);
+                txn.addCommitData(serialize(rejected));
+            }
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            txn.close();
+            Assertions.assertTrue(error.getMessage().contains(
+                    "partitions: dt=p0, dt=p1, dt=p2, dt=p3, dt=p4, ... (8 total)"),
+                    error.getMessage());
+            Assertions.assertFalse(error.getMessage().contains("dt=p5"), error.getMessage());
+            Assertions.assertTrue(client.addedPartitions.isEmpty());
+        }
     }
 
     @Test
