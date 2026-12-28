@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -24,15 +26,23 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/block/block.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_number.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/sink/writer/vhive_partition_writer.h"
+#include "exec/sink/writer/vhive_table_writer.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "format/transformer/vfile_format_transformer.h"
 #include "io/fs/obj_storage_file_system.h"
 #include "io/fs/obj_storage_file_writer.h"
 #include "runtime/exec_env.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -177,6 +187,97 @@ ReportStatusRequest report_request(RuntimeState* state, bool done) {
 }
 
 } // namespace
+
+TEST(VHivePartitionWriterReportLifecycleTest, ProfileCountsOnlyPhysicalWrites) {
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_pool = env->_arrow_memory_pool;
+    env->_arrow_memory_pool = arrow::default_memory_pool();
+    Defer restore_pool([&] { env->_arrow_memory_pool = previous_pool; });
+    for (bool mixed : {false, true}) {
+        MockRuntimeState state;
+        RuntimeProfile profile("HiveWriter");
+        auto* counters = profile.create_child("CustomCounters");
+        const test::ScopedTempDirectory directory("hive-write-profile");
+        TDataSink sink;
+        sink.__set_hive_table_sink(THiveTableSink());
+        auto& table = sink.hive_table_sink;
+        table.location.__set_write_path(directory.path().string());
+        table.location.__set_file_type(TFileType::FILE_LOCAL);
+        table.__set_compression_type(TFileCompressType::PLAIN);
+        table.__set_file_format(TFileFormatType::FORMAT_CSV_PLAIN);
+        table.serde_properties.__set_skip_header_or_footer(true);
+        auto type = std::make_shared<DataTypeInt32>();
+        VExprContextSPtrs exprs;
+        Block block;
+        auto add_column = [&](const std::string& name, THiveColumnType::type kind, int index) {
+            THiveColumn column;
+            column.__set_name(name);
+            column.__set_column_type(kind);
+            table.columns.push_back(column);
+            exprs.push_back(VExprContext::create_shared(
+                    VSlotRef::create_shared(index, index, -1, type, name)));
+            auto data = ColumnInt32::create();
+            data->get_data().push_back(1);
+            data->get_data().push_back(2);
+            block.insert({std::move(data), type, name});
+        };
+        add_column("v", THiveColumnType::REGULAR, 0);
+        if (mixed) {
+            add_column("p", THiveColumnType::PARTITION_KEY, 1);
+            THivePartition partition;
+            partition.__set_values({"2"});
+            partition.__set_file_format(TFileFormatType::FORMAT_PARQUET);
+            partition.location.__set_file_type(TFileType::FILE_LOCAL);
+            table.__set_partitions({partition});
+            std::filesystem::create_directory(directory.path() / "p=2");
+        }
+        VHiveTableWriter writer(sink, exprs, nullptr, nullptr);
+        ASSERT_TRUE(writer.open(&state, &profile).ok());
+        auto status = writer.write(&state, block);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_TRUE(writer.close(Status::OK()).ok());
+        for (const auto* name : {"WrittenRows", "WriteFileCount", "PartitionsWriteCount"}) {
+            EXPECT_EQ(mixed ? 1 : 0, counters->get_counter(name)->value()) << name;
+        }
+    }
+}
+
+TEST(VHivePartitionWriterReportLifecycleTest, RejectsSkippedTextRowsBeforeCreatingFile) {
+    MockRuntimeState state;
+    const VExprContextSPtrs output_exprs;
+    const test::ScopedTempDirectory directory("hive-text-skip");
+    const auto path = directory.path().string();
+    TDataSink sink;
+    auto& table = sink.hive_table_sink;
+    table.__set_file_format(TFileFormatType::FORMAT_PARQUET);
+    table.serde_properties.__set_skip_header_or_footer(true);
+    // APPEND uses the existing partition's TEXT format even on a Parquet table.
+    VHivePartitionWriter::WriteInfo info {.write_path = path,
+                                          .original_write_path = path,
+                                          .target_path = path,
+                                          .file_type = TFileType::FILE_LOCAL,
+                                          .broker_addresses = {}};
+    VHivePartitionWriter writer(sink, "p=1", TUpdateMode::APPEND, output_exprs, {}, info, "part", 0,
+                                TFileFormatType::FORMAT_CSV_PLAIN, TFileCompressType::PLAIN,
+                                &table.serde_properties, table.hadoop_config);
+    ASSERT_TRUE(writer.open(&state, state.runtime_profile()).ok());
+    Block block;
+    ASSERT_TRUE(writer.write(block).ok());
+    EXPECT_EQ(0, writer.written_len());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+
+    TReportExecStatusParams report;
+    state.append_external_file_commit_data(&report, false);
+    EXPECT_FALSE(report.__isset.hive_partition_updates);
+    state.append_external_file_commit_data(&report, true);
+    ASSERT_EQ(1, report.hive_partition_updates.size());
+    const auto& rejected = report.hive_partition_updates.front();
+    EXPECT_EQ("p=1", rejected.name);
+    EXPECT_TRUE(rejected.__isset.rejected_text_write);
+    EXPECT_TRUE(rejected.rejected_text_write);
+    EXPECT_TRUE(rejected.file_names.empty());
+    EXPECT_TRUE(std::filesystem::is_empty(directory.path()));
+}
 
 TEST(VHivePartitionWriterReportLifecycleTest,
      PeriodicReportDefersMetadataAndFinalReportTransfersUploadIdentity) {

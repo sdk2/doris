@@ -65,6 +65,20 @@ VHivePartitionWriter::VHivePartitionWriter(const TDataSink& t_sink, std::string 
 Status VHivePartitionWriter::open(RuntimeState* state, RuntimeProfile* operator_profile) {
     _state = state;
 
+    // A dynamic APPEND can mix TEXT and columnar writers. An error status here would
+    // cancel siblings before their final reports transfer staged files and upload IDs.
+    // Only a coordinator that understands the rejection marker sends this flag.
+    if (_file_format_type == TFileFormatType::FORMAT_CSV_PLAIN &&
+        _hive_serde_properties->__isset.skip_header_or_footer &&
+        _hive_serde_properties->skip_header_or_footer) {
+        _rejected_text_write = true;
+        THivePartitionUpdate rejected;
+        rejected.__set_name(_partition_name);
+        rejected.__set_rejected_text_write(true);
+        _state->add_hive_partition_updates(rejected);
+        return Status::OK();
+    }
+
     io::FSPropertiesRef fs_properties(_write_info.file_type);
     fs_properties.properties = &_hadoop_conf;
     if (!_write_info.broker_addresses.empty()) {
@@ -133,6 +147,9 @@ Status VHivePartitionWriter::open(RuntimeState* state, RuntimeProfile* operator_
 }
 
 Status VHivePartitionWriter::close(const Status& status) {
+    if (_rejected_text_write) {
+        return Status::OK();
+    }
     Status result_status;
     if (_file_format_transformer != nullptr) {
         result_status = _file_format_transformer->close();
@@ -162,6 +179,9 @@ Status VHivePartitionWriter::close(const Status& status) {
 }
 
 Status VHivePartitionWriter::write(Block& block) {
+    if (_rejected_text_write) {
+        return Status::OK();
+    }
     RETURN_IF_ERROR(_file_format_transformer->write(block));
     _row_count += block.rows();
     return Status::OK();

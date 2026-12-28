@@ -61,6 +61,7 @@ import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -245,6 +246,24 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
     @Override
     public void commit() {
+        // Only decide after all successful final reports have transferred their files and upload IDs.
+        // Throwing from addCommitData would cancel sibling fragments before that handoff.
+        if (hivePartitionUpdates.stream().anyMatch(THivePartitionUpdate::isRejectedTextWrite)) {
+            DorisConnectorException rejection = new DorisConnectorException(
+                    "Cannot write Hive TEXT files with positive skip.header.line.count or "
+                            + "skip.footer.line.count: Hive would skip data rows");
+            try {
+                if (stagingDirectory.isPresent()) {
+                    deleteRejectedWriteFiles(stagingDirectory.get());
+                } else {
+                    rollback();
+                }
+            } catch (Exception cleanupFailure) {
+                LOG.warn("Failed to clean up rejected Hive write {}", queryId, cleanupFailure);
+                rejection.addSuppressed(cleanupFailure);
+            }
+            throw rejection;
+        }
         long lockId;
         try {
             String user = session == null ? "doris" : session.getUser();
@@ -270,6 +289,55 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                 // a retry that could duplicate data. HMS expires abandoned standalone locks as a fallback.
                 LOG.warn("Failed to release hive commit lock {} for {}", lockId, queryId, e);
             }
+        }
+    }
+
+    // Match the reported directory and file name against actual files under the per-write
+    // staging root. Never delete a directory or use a reported path to select a filesystem.
+    private void deleteRejectedWriteFiles(String root) throws IOException {
+        Map<String, String> directories = new HashMap<>();
+        for (THivePartitionUpdate update : hivePartitionUpdates) {
+            if (!update.isRejectedTextWrite()) {
+                for (String file : update.getFileNames()) {
+                    directories.put(file, update.getLocation().getWritePath());
+                }
+            }
+        }
+        if (directories.isEmpty()) {
+            return;
+        }
+        Location staging = Location.of(root);
+        FileSystem fs = getFileSystem().forLocation(staging);
+        String prefix = queryId + "_";
+        IOException failure = null;
+        // OneLake uses Hadoop paths on BE, but FE lists blobs through Azure's URI decoder.
+        // Quote the literal staging prefix once. Listed blob names are already raw SDK keys.
+        boolean abfs = fs instanceof ObjFileSystem
+                && ("abfs".equalsIgnoreCase(staging.scheme()) || "abfss".equalsIgnoreCase(staging.scheme()));
+        URI rootUri = new Path(root).toUri();
+        Location listing = abfs ? Location.of(rootUri.toASCIIString().replace("+", "%2B")) : staging;
+        for (FileEntry entry : fs.listFilesRecursive(listing)) {
+            Location file = entry.location();
+            String name = file.fileName();
+            if (name.startsWith(prefix) && HiveWriteUtils.pathsEqual(directories.get(name), file.parent().uri())) {
+                try {
+                    if (abfs) {
+                        String path = file.withoutScheme();
+                        String key = path.substring(path.indexOf('/') + 1);
+                        ((ObjFileSystem) fs).deleteObjectsByKeys(rootUri.getUserInfo(), List.of(key));
+                    } else {
+                        fs.delete(file, false);
+                    }
+                } catch (IOException e) {
+                    if (failure == null) {
+                        failure = new IOException("Failed to clean up rejected Hive write " + queryId);
+                    }
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
