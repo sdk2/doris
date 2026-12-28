@@ -75,6 +75,7 @@ public final class HiveTextProperties {
     private static final String ESCAPE_DELIM = "escape.delim";
     private static final String SERIALIZATION_NULL_FORMAT = "serialization.null.format";
     private static final String SKIP_HEADER_LINE_COUNT = "skip.header.line.count";
+    private static final String SKIP_FOOTER_LINE_COUNT = "skip.footer.line.count";
     // OpenX JSON serde: skip malformed rows instead of erroring. Mirrors legacy
     // HiveProperties.PROP_OPENX_IGNORE_MALFORMED_JSON / DEFAULT_OPENX_IGNORE_MALFORMED_JSON.
     private static final String IGNORE_MALFORMED_JSON = "ignore.malformed.json";
@@ -127,7 +128,7 @@ public final class HiveTextProperties {
         }
 
         // Skip header count from table parameters
-        int skipLines = getSkipHeaderCount(tableParams);
+        int skipLines = parseSkipLineCount(tableParams == null ? null : tableParams.get(SKIP_HEADER_LINE_COUNT));
         result.put(ScanNodePropertyKeys.TEXT_SKIP_LINES, String.valueOf(skipLines));
         result.put(ScanNodePropertyKeys.TEXT_SERDE_LIB, serDeLib);
         return result;
@@ -255,11 +256,12 @@ public final class HiveTextProperties {
         return defValue;
     }
 
-    private static int getSkipHeaderCount(Map<String, String> tableParams) {
-        if (tableParams == null) {
-            return 0;
-        }
-        String value = tableParams.get(SKIP_HEADER_LINE_COUNT);
+    static boolean hasSkippedLines(Map<String, String> sdParams, Map<String, String> tableParams) {
+        return parseSkipLineCount(serdeVal(sdParams, tableParams, SKIP_HEADER_LINE_COUNT)) > 0
+                || parseSkipLineCount(serdeVal(sdParams, tableParams, SKIP_FOOTER_LINE_COUNT)) > 0;
+    }
+
+    private static int parseSkipLineCount(String value) {
         if (value == null || value.isEmpty()) {
             return 0;
         }

@@ -384,6 +384,8 @@ struct THiveSerDeProperties {
     4: optional string mapkv_delim
     5: optional string escape_char
     6: optional string null_format
+    // Hive skips data rows in each TEXT file when either line count is positive.
+    7: optional bool skip_header_or_footer
 }
 
 struct THiveTableSink {
@@ -425,6 +427,8 @@ struct THivePartitionUpdate {
     5: optional i64 row_count
     6: optional i64 file_size
     7: optional list<TS3MPUPendingUpload> s3_mpu_pending_uploads
+    // A TEXT writer suppressed by skip_header_or_footer. Reject after all final reports arrive.
+    8: optional bool rejected_text_write
 }
 
 enum TFileContent {

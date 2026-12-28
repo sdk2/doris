@@ -30,7 +30,7 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Pure, metastore-parameter-only helpers ported verbatim from the legacy fe-core write planner
+ * Pure, metastore-parameter-only helpers based on the legacy fe-core write planner
  * ({@code planner.BaseExternalTableDataSink} format/compress resolution and
  * {@code datasource.hive.HiveProperties} + {@code HiveMetaStoreClientHelper} SerDe-delimiter resolution),
  * homed here so {@link HiveWritePlanProvider} stays readable. Operates only on the SPI
@@ -151,6 +151,11 @@ final class HiveSinkHelper {
         getEscapeDelimiter(tableParams, sdParams).ifPresent(serDeProperties::setEscapeChar);
         // 6. null format
         serDeProperties.setNullFormat(getNullFormat(tableParams, sdParams));
+        // Only BE knows the format of each dynamic APPEND target. Carry the table's effective
+        // skip settings even when its default format is not TEXT.
+        if (HiveTextProperties.hasSkippedLines(sdParams, tableParams)) {
+            serDeProperties.setSkipHeaderOrFooter(true);
+        }
         return serDeProperties;
     }
 

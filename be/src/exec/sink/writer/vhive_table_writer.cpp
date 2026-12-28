@@ -96,7 +96,13 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
     materialize_block_inplace(output_block);
 
     std::unordered_map<std::shared_ptr<VHivePartitionWriter>, IColumn::Filter> writer_positions;
-    _row_count += output_block.rows();
+    auto open_writer = [&](const std::shared_ptr<VHivePartitionWriter>& writer) -> Status {
+        RETURN_IF_ERROR(writer->open(_state, _operator_profile));
+        if (!writer->rejected_text_write()) {
+            ++_write_file_count;
+        }
+        return Status::OK();
+    };
     auto& hive_table_sink = _t_sink.hive_table_sink;
 
     if (_partition_columns_input_index.empty()) {
@@ -111,7 +117,7 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                     return e.to_status();
                 }
                 _partitions_to_writers.insert({"", writer});
-                RETURN_IF_ERROR(writer->open(_state, _operator_profile));
+                RETURN_IF_ERROR(open_writer(writer));
             } else {
                 if (writer_iter->second->written_len() > config::hive_sink_max_file_size) {
                     std::string file_name(writer_iter->second->file_name());
@@ -128,15 +134,19 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                         return e.to_status();
                     }
                     _partitions_to_writers.insert({"", writer});
-                    RETURN_IF_ERROR(writer->open(_state, _operator_profile));
+                    RETURN_IF_ERROR(open_writer(writer));
                 } else {
                     writer = writer_iter->second;
                 }
             }
         }
         SCOPED_RAW_TIMER(&_partition_writers_write_ns);
+        if (writer->rejected_text_write()) {
+            return Status::OK();
+        }
         output_block.erase(_non_write_columns_indices);
         RETURN_IF_ERROR(writer->write(output_block));
+        _row_count += output_block.rows();
         return Status::OK();
     }
 
@@ -159,10 +169,7 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                 try {
                     auto writer = _create_partition_writer(output_block, position, file_name,
                                                            file_name_index);
-                    RETURN_IF_ERROR(writer->open(_state, _operator_profile));
-                    IColumn::Filter filter(output_block.rows(), 0);
-                    filter[position] = 1;
-                    writer_positions.insert({writer, std::move(filter)});
+                    RETURN_IF_ERROR(open_writer(writer));
                     _partitions_to_writers.insert({partition_name, writer});
                     writer_ptr = writer;
                 } catch (doris::Exception& e) {
@@ -171,9 +178,9 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                 return Status::OK();
             };
 
+            std::shared_ptr<VHivePartitionWriter> writer;
             auto writer_iter = _partitions_to_writers.find(partition_name);
             if (writer_iter == _partitions_to_writers.end()) {
-                std::shared_ptr<VHivePartitionWriter> writer;
                 if (_partitions_to_writers.size() + 1 >
                     config::table_sink_partition_write_max_partition_nums_per_writer) {
                     return Status::InvalidArgument(
@@ -188,7 +195,6 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                 }
                 RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
             } else {
-                std::shared_ptr<VHivePartitionWriter> writer;
                 if (writer_iter->second->written_len() > config::hive_sink_max_file_size) {
                     std::string file_name(writer_iter->second->file_name());
                     int file_name_index = writer_iter->second->file_name_index();
@@ -203,14 +209,12 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
                 } else {
                     writer = writer_iter->second;
                 }
-                auto writer_pos_iter = writer_positions.find(writer);
-                if (writer_pos_iter == writer_positions.end()) {
-                    IColumn::Filter filter(output_block.rows(), 0);
-                    filter[i] = 1;
-                    writer_positions.insert({writer, std::move(filter)});
-                } else {
-                    writer_pos_iter->second[i] = 1;
-                }
+            }
+            // Keep the rejected writer for subsequent rows, but never allocate a filter for it.
+            if (!writer->rejected_text_write()) {
+                auto pos =
+                        writer_positions.try_emplace(writer, output_block.rows(), UInt8 {0}).first;
+                pos->second[i] = 1;
             }
         }
     }
@@ -220,6 +224,7 @@ Status VHiveTableWriter::write(RuntimeState* state, Block& block) {
         Block filtered_block;
         RETURN_IF_ERROR(_filter_block(output_block, &it->second, &filtered_block));
         RETURN_IF_ERROR(it->first->write(filtered_block));
+        _row_count += filtered_block.rows();
     }
     return Status::OK();
 }
@@ -249,10 +254,14 @@ Status VHiveTableWriter::_filter_block(doris::Block& block, const IColumn::Filte
 
 Status VHiveTableWriter::close(Status status) {
     Status result_status;
-    int64_t partitions_to_writers_size = _partitions_to_writers.size();
+    int64_t written_partitions = 0;
     {
         SCOPED_RAW_TIMER(&_close_ns);
         for (const auto& pair : _partitions_to_writers) {
+            if (pair.second->rejected_text_write()) {
+                continue;
+            }
+            ++written_partitions;
             Status st = pair.second->close(status);
             if (!st.ok()) {
                 LOG(WARNING) << fmt::format("partition writer close failed for partition {}",
@@ -272,7 +281,7 @@ Status VHiveTableWriter::close(Status status) {
         COUNTER_SET(_send_data_timer, _send_data_ns);
         COUNTER_SET(_partition_writers_dispatch_timer, _partition_writers_dispatch_ns);
         COUNTER_SET(_partition_writers_write_timer, _partition_writers_write_ns);
-        COUNTER_SET(_partition_writers_count, partitions_to_writers_size);
+        COUNTER_SET(_partition_writers_count, written_partitions);
         COUNTER_SET(_close_timer, _close_ns);
         COUNTER_SET(_write_file_counter, _write_file_count);
     }
@@ -383,7 +392,6 @@ std::shared_ptr<VHivePartitionWriter> VHiveTableWriter::_create_partition_writer
                                            hive_table_sink.broker_addresses.end());
     }
 
-    _write_file_count++;
     std::vector<std::string> column_names;
     column_names.reserve(hive_table_sink.columns.size());
     for (int i = 0; i < hive_table_sink.columns.size(); i++) {

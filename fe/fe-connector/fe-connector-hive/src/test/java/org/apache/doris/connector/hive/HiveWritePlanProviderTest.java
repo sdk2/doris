@@ -488,8 +488,54 @@ public class HiveWritePlanProviderTest {
         Assertions.assertEquals("\2", sink.getSerdeProperties().getCollectionDelim());
         Assertions.assertEquals("\003", sink.getSerdeProperties().getMapkvDelim());
         Assertions.assertEquals("\\N", sink.getSerdeProperties().getNullFormat());
+        Assertions.assertFalse(sink.getSerdeProperties().isSetSkipHeaderOrFooter());
         Assertions.assertFalse(sink.getSerdeProperties().isSetEscapeChar(),
                 "with no escape.delim the escape char must stay unset (legacy sets it only when present)");
+    }
+
+    @Test
+    public void planWritePropagatesHiveTextSkipCounts() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        for (String key : new String[] {"skip.header.line.count", "skip.footer.line.count"}) {
+            client.table = tableBuilder().parameters(Collections.singletonMap(key, "2")).build();
+            Assertions.assertTrue(planSink(client, new RecordingConnectorContext(), handle())
+                    .getSerdeProperties().isSkipHeaderOrFooter(), key);
+
+            // Existing partitions can use TEXT even when the table default is Parquet.
+            client.table = tableBuilder().inputFormat(PARQUET_INPUT_FORMAT)
+                    .sdParameters(Collections.singletonMap(key, "1")).build();
+            Assertions.assertTrue(planSink(client, new RecordingConnectorContext(), handle())
+                    .getSerdeProperties().isSkipHeaderOrFooter(), key);
+
+            client.table = tableBuilder().parameters(Collections.singletonMap(key, "0"))
+                    .sdParameters(Collections.singletonMap(key, "1")).build();
+            Assertions.assertFalse(planSink(client, new RecordingConnectorContext(), handle())
+                    .getSerdeProperties().isSkipHeaderOrFooter(), key);
+        }
+    }
+
+    @Test
+    public void planWriteResolvesHeaderAndFooterIndependently() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        String header = "skip.header.line.count";
+        String footer = "skip.footer.line.count";
+        for (String key : List.of(header, footer)) {
+            String other = key.equals(header) ? footer : header;
+            for (String value : List.of("0", "-1", "invalid", "2147483648")) {
+                client.table = tableBuilder().parameters(Map.of(key, value))
+                        .sdParameters(Map.of(key, "1")).build();
+                Assertions.assertFalse(planSink(client, new RecordingConnectorContext(), handle())
+                        .getSerdeProperties().isSkipHeaderOrFooter(), key + "=" + value);
+
+                client.table = tableBuilder().parameters(Map.of(key, value))
+                        .sdParameters(Map.of(key, "1", other, "1")).build();
+                Assertions.assertTrue(planSink(client, new RecordingConnectorContext(), handle())
+                        .getSerdeProperties().isSkipHeaderOrFooter(), other);
+            }
+        }
+        client.table = tableBuilder().parameters(Map.of(header, "1", footer, "1")).build();
+        Assertions.assertTrue(planSink(client, new RecordingConnectorContext(), handle())
+                .getSerdeProperties().isSkipHeaderOrFooter());
     }
 
     @Test
