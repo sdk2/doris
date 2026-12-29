@@ -120,6 +120,9 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private static final long COMMIT_LOCK_HEARTBEAT_SECONDS = 10;
     private static final int NOTIFICATION_BATCH_SIZE = 1000;
     private static final Pattern STAGED_FILE_NAME = Pattern.compile("[a-zA-Z0-9_.-]+");
+    // Schemes served by the plain HDFS provider. FILE_HDFS also covers non-HDFS providers such as OneLake,
+    // so early rollback cleanup must authorize ViewFS mounts explicitly alongside hdfs.
+    private static final Set<String> HDFS_PROVIDER_SCHEMES = Set.of("hdfs", "viewfs");
 
     private final long transactionId;
     private final HmsClient hmsClient;
@@ -327,6 +330,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         // Classify every partition before preparing any file moves, MPU completions or HMS mutations.
         finishInsertTable(nameMapping);
         validateWriteMetadataBeforePublication();
+        preflightPartitionAdds();
         hmsCommitter = new HmsCommitter();
         try {
             for (Map.Entry<NameMapping, Action<TableAndMore>> entry : tableActions.entrySet()) {
@@ -381,6 +385,54 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         } finally {
             hmsCommitter.runClearPathsForFinish();
             hmsCommitter.shutdownExecutorService();
+        }
+    }
+
+    // Check the whole batch before prepare can move a sibling partition or arm cleanup for an
+    // occupied target. This detects existing conflicts, not concurrent changes after the check.
+    private void preflightPartitionAdds() {
+        // Scope is FILE_HDFS additions only. FILE_LOCAL is a unit-test-only filesystem (FE and BE
+        // local paths are not shared across hosts), and FILE_BROKER has no FE SPI filesystem wired
+        // for catalog paths; both keep their pre-existing behavior and are out of scope here.
+        if (fileType != TFileType.FILE_HDFS) {
+            return;
+        }
+        for (Map<List<String>, Action<PartitionAndMore>> actions : partitionActions.values()) {
+            for (Action<PartitionAndMore> action : actions.values()) {
+                if (action.getType() == ActionType.ADD) {
+                    preflightPartitionAdd(action.getData());
+                }
+            }
+        }
+    }
+
+    private void preflightPartitionAdd(PartitionAndMore partition) {
+        String source = partition.getCurrentLocation();
+        String target = partition.getTargetPath();
+        if (target.equals(source)) {
+            return;
+        }
+        try {
+            context.executeAuthenticated(() -> {
+                FileSystem fs = getFileSystem();
+                if (!fs.exists(Location.of(source))) {
+                    throw new IOException("Staging directory does not exist: " + source);
+                }
+                if (fs.exists(Location.of(target))) {
+                    throw new IOException("Partition destination already exists: " + target);
+                }
+                return null;
+            });
+        } catch (Exception e) {
+            // The SQL executor displays only the deepest cause. Keep the context in that message
+            // and retain the original exception for the FE log.
+            String message = e.getMessage();
+            String reason = message == null || message.isBlank() ? e.getClass().getName() : message;
+            DorisConnectorException failure = new DorisConnectorException("Failed to preflight Hive partition "
+                    + partition.getPartitionName() + " of " + nameMapping.getFullRemoteName()
+                    + " from " + source + " to " + target + ": " + reason);
+            failure.addSuppressed(e);
+            throw failure;
         }
     }
 
@@ -500,7 +552,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             Path path = new Path(root);
             String scheme = path.toUri().getScheme();
             if (fileType == TFileType.FILE_HDFS && path.isAbsolute()
-                    && (scheme == null || "hdfs".equalsIgnoreCase(scheme))
+                    && isHdfsProviderScheme(scheme)
                     && queryId != null && !queryId.isEmpty() && !hivePartitionUpdates.isEmpty()) {
                 deleteReportedStagingFiles(root, failures);
             } else {
@@ -544,6 +596,11 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             abort.join();
         }
         failures.throwIfAny(transactionId);
+    }
+
+    private static boolean isHdfsProviderScheme(String scheme) {
+        // Scheme-less absolute paths keep the legacy default-filesystem behavior.
+        return scheme == null || HDFS_PROVIDER_SCHEMES.contains(scheme.toLowerCase(Locale.ROOT));
     }
 
     private static final class CleanupFailures {
